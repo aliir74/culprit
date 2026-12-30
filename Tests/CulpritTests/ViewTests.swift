@@ -64,10 +64,18 @@ final class ViewTests: CulpritTestCase {
                         ticks: CPUTicks(
                             user: UInt64(step) * 90, system: 0, idle: UInt64(step) * 10, nice: 0))
                 }))
+        // Keep one label mounted, just as MenuBarExtra does between samples.
+        let bar = Stage(MenuBarLabel(model: model))
+        defer { bar.close() }
+        await bar.settle()
+        let waiting = bar.pixels()
         let unknown = picture(MenuBarLabel(model: model))
         await model.refresh()
         XCTAssertEqual(picture(MenuBarLabel(model: model)), unknown, "Still nothing to show")
         for _ in 0..<3 { await model.refresh() }
+        await bar.settle()
+        let sampled = bar.pixels()
+        XCTAssertNotEqual(sampled, waiting)
         let drawn = Set(
             IndicatorStyle.allCases.map { picture(MenuBarLabel(model: model, style: $0)) })
         XCTAssertEqual(drawn.count, IndicatorStyle.allCases.count)
@@ -75,6 +83,8 @@ final class ViewTests: CulpritTestCase {
         XCTAssertEqual(Set(IndicatorStyle.allCases.map(\.title)).count, 5)
         XCTAssertEqual(Set(IndicatorStyle.allCases.map(\.id)).count, 5)
         model.indicator = .ring
+        await bar.settle()
+        XCTAssertNotEqual(bar.pixels(), sampled)
         XCTAssertEqual(
             picture(MenuBarLabel(model: model)), picture(MenuBarLabel(model: model, style: .ring)))
     }
