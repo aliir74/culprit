@@ -226,12 +226,12 @@ final class Model: ObservableObject {
             let held = Set(paused.values.joined().filter(\.isSame).map(\.pid))
             // reapPlan picks Compose containers by worktree alone. When a live session
             // works in the same worktree as the leftovers, the containers are its too.
-            let liveWorktrees = Set(
-                sample.roster.sessions.compactMap {
-                    Self.worktree(of: $0.cwd)
-                } as [String?])
+            let liveWorktrees: [String] = sample.roster.sessions.compactMap {
+                Self.worktree(of: $0.cwd)
+            }
             let containers = full.containers.filter {
-                !liveWorktrees.contains(Self.worktree(of: $0.workingDirectory))
+                let worktree = Self.worktree(of: $0.workingDirectory)
+                return !liveWorktrees.contains { $0 == worktree }
             }
             kept += full.containers.count - containers.count
             let plan = ReapPlan(
