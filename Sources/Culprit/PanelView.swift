@@ -362,8 +362,17 @@ struct LeftoversView: View {
     @ObservedObject var model: Model
     let rows: [PanelData.LeftoverRow]
     let canStop: Bool
-    @State private var open = false
-    @State private var confirming = false
+    @State private var open: Bool
+    @State private var confirming: Bool
+
+    // Swift 6.3 coverage reports these inline State defaults as unexecuted.
+    init(model: Model, rows: [PanelData.LeftoverRow], canStop: Bool) {
+        self.model = model
+        self.rows = rows
+        self.canStop = canStop
+        _open = State(initialValue: false)
+        _confirming = State(initialValue: false)
+    }
 
     var body: some View {
         if !rows.isEmpty {
