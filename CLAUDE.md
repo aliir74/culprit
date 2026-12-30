@@ -11,6 +11,7 @@ Sources/Culprit/Model.swift        sampling loop, history, stopping leftovers, l
 Sources/Culprit/PanelData.swift    builds rows from one engine reading (off the main actor)
 Sources/Culprit/PanelView.swift    all SwiftUI views
 Sources/Culprit/ProcInfo.swift     libproc helpers, git repo/branch from .git without spawning git
+Tests/CulpritTests/                tests; Support.swift has the fakes and the click helper
 Scripts/build-app.sh               swift build + .app bundle + ad-hoc sign; --universal for releases
 Scripts/install-app.sh             build-app.sh, then install into /Applications
 Scripts/package-release.sh         universal build zipped to build/Culprit-<version>.zip
@@ -21,6 +22,8 @@ Scripts/package-release.sh         universal build zipped to build/Culprit-<vers
 ```bash
 ./Scripts/install-app.sh                       # build and install, then relaunch the app
 swift build                                    # compile check only
+swift test                                     # tests only
+bash .github/check.sh                          # format, warnings, tests, full coverage (CHECKS.md)
 .build/release/Culprit --snapshot out.png      # render the panel to a PNG and exit
 ./Scripts/package-release.sh                   # what CI and the release run
 ```

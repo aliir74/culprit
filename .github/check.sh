@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+swift --version
+git ls-files -z '*.swift' | xargs -0 xcrun swift-format lint --strict
+# Package.swift turns warnings in this package's own targets into errors.
+export CULPRIT_STRICT=1
+swift build -c release --product Culprit -j 2 --force-resolved-versions
+swift test -j 2 --enable-code-coverage --force-resolved-versions
+report=$(swift test --show-codecov-path)
+python3 - "$report" <<'PYTHON'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "Sources"])
+expected = {Path(p).resolve() for p in tracked.decode().split("\0") if p.endswith(".swift")}
+with open(sys.argv[1]) as stream:
+    blocks = json.load(stream)["data"]
+files = {Path(f["filename"]).resolve(): f for block in blocks for f in block["files"]}
+if not expected:
+    sys.exit("No tracked production sources")
+errors = []
+# Swift reports no branch counts, so a 100% branch figure would prove nothing. Regions cover
+# each arm of an if, guard, switch, ternary, && and ??.
+for path in sorted(expected):
+    name = path.relative_to(Path.cwd().resolve())
+    if path not in files:
+        errors.append(f"{name}: missing from the coverage data")
+        continue
+    summary = files[path]["summary"]
+    for metric in ("lines", "functions", "regions"):
+        counts = summary[metric]
+        print(f"{name}: {metric} {counts['covered']}/{counts['count']}")
+        if not counts["count"] or counts["covered"] != counts["count"]:
+            errors.append(f"{name}: {metric} {counts['covered']}/{counts['count']}")
+    if summary["branches"]["covered"] != summary["branches"]["count"]:
+        errors.append(f"{name}: branches {summary['branches']}")
+    for line, column, count, has_count, is_entry, is_gap in files[path]["segments"]:
+        if has_count and is_entry and not is_gap and not count:
+            errors.append(f"{name}:{line}:{column}: not covered")
+if errors:
+    sys.exit("\n".join(["Coverage is below 100%:", *errors]))
+PYTHON

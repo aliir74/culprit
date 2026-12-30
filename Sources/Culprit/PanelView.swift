@@ -68,32 +68,47 @@ struct PanelView: View {
         }
         // A paused session reads 0% and sorts last, so it is kept in view regardless of
         // its place: a frozen session nobody can see is one nobody resumes.
-        let visible = showAllAgents ? data.agents
-            : data.agents.enumerated().filter { $0.offset < 5 || model.paused[$0.element.id] != nil }
-                .map(\.element)
+        let visible =
+            showAllAgents
+            ? data.agents
+            : data.agents.enumerated().filter {
+                $0.offset < 5 || model.paused[$0.element.id] != nil
+            }
+            .map(\.element)
         ForEach(visible) { row in
-            AgentRowView(row: row, history: model.history[row.id] ?? [],
-                         expanded: expanded.contains(row.id),
-                         paused: model.paused[row.id] != nil,
-                         busy: model.pausing.contains(row.id),
-                         canPause: data.canStop,
-                         togglePause: {
-                             let paused = model.paused[row.id] != nil
-                             Task {
-                                 if paused { await model.resume(row.key) }
-                                 else { await model.pause(row.key) }
-                             }
-                         }) {
+            AgentRowView(
+                row: row, history: model.history[row.id],
+                expanded: expanded.contains(row.id),
+                paused: model.paused[row.id] != nil,
+                busy: model.pausing.contains(row.id),
+                canPause: data.canStop,
+                togglePause: {
+                    let paused = model.paused[row.id] != nil
+                    Task {
+                        if paused {
+                            await model.resume(row.key)
+                        } else {
+                            await model.pause(row.key)
+                        }
+                    }
+                }
+            ) {
                 withAnimation(.easeOut(duration: 0.15)) {
-                    if expanded.contains(row.id) { expanded.remove(row.id) }
-                    else { expanded.insert(row.id) }
+                    if expanded.contains(row.id) {
+                        expanded.remove(row.id)
+                    } else {
+                        expanded.insert(row.id)
+                    }
                 }
             }
         }
         let rest = data.agents.filter { row in !visible.contains { $0.id == row.id } }
         if showAllAgents ? data.agents.count > 5 : !rest.isEmpty {
-            MoreButton(label: showAllAgents ? "Show fewer"
-                       : "\(rest.count) more · \(Fmt.cpu(rest.reduce(0) { $0 + ($1.cpu ?? 0) }))") {
+            MoreButton(
+                label: showAllAgents
+                    ? "Show fewer"
+                    : "\(rest.count) more · \(Fmt.cpu(rest.reduce(0) { $0 + ($1.cpu ?? 0) }))"
+            ) {
                 showAllAgents.toggle()
             }
         }
@@ -126,7 +141,8 @@ struct HeaderView: View {
                     .foregroundStyle(.tertiary)
                     .help(explanation)
             }
-            CoreBar(busyCores: header.busyCores ?? 0, cpuCount: header.cpuCount, color: header.severity)
+            CoreBar(
+                busyCores: header.busyCores ?? 0, cpuCount: header.cpuCount, color: header.severity)
             HStack {
                 Text("Memory \(Fmt.gb(header.memUsed)) of \(Fmt.gb(header.memTotal))")
                 Spacer()
@@ -141,17 +157,21 @@ struct HeaderView: View {
 
     private var coresLine: String {
         let cores = header.busyCores.map { String(format: "%.1f", $0) } ?? "—"
-        return "\(cores) of \(header.cpuCount) cores · \(Int(header.queuedThreads.rounded())) waiting"
+        return
+            "\(cores) of \(header.cpuCount) cores · \(Int(header.queuedThreads.rounded())) waiting"
     }
 
-    private var explanation: String {
+    var explanation: String {
         var lines = ["Rows are per core, as in Activity Monitor: 100% is one full core."]
         if let unaccounted = header.unaccountedCores {
-            lines.append(String(format: "%.1f busy cores are not shown in any row: kernel time, "
-                                + "sampling gaps, and processes of other users.", unaccounted))
+            lines.append(
+                String(
+                    format: "%.1f busy cores are not shown in any row: kernel time, "
+                        + "sampling gaps, and processes of other users.", unaccounted))
         }
-        lines.append("\(header.hiddenProcesses) of \(header.totalProcesses) processes belong to "
-                     + "other users and cannot be read without root.")
+        lines.append(
+            "\(header.hiddenProcesses) of \(header.totalProcesses) processes belong to "
+                + "other users and cannot be read without root.")
         lines.append("“Waiting” is the 1-minute load average: threads ready to run.")
         return lines.joined(separator: "\n")
     }
@@ -210,16 +230,22 @@ struct SectionTitle: View {
     }
 }
 
+/// Opens a folder in Finder. `NSWorkspace` outside tests.
+protocol FolderOpener {
+    func selectFile(_ fullPath: String?, inFileViewerRootedAtPath rootFullPath: String) -> Bool
+}
+extension NSWorkspace: FolderOpener {}
+
 struct AgentRowView: View {
     let row: PanelData.AgentRow
-    let history: [Double]
+    let history: [Double]?
     let expanded: Bool
     let paused: Bool
     let busy: Bool
     let canPause: Bool
+    var finder: any FolderOpener = NSWorkspace.shared
     let togglePause: () -> Void
     let toggle: () -> Void
-    @State private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -273,8 +299,7 @@ struct AgentRowView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 5)
             .contentShape(Rectangle())
-            .background(hover ? Color.primary.opacity(0.05) : .clear)
-            .onHover { hover = $0 }
+            .modifier(HoverHighlight())
             .onTapGesture(perform: toggle)
 
             if expanded {
@@ -316,16 +341,20 @@ struct AgentRowView: View {
             .foregroundStyle(paused ? Color.blue : Color.secondary)
             // Resuming works from the record alone, so only pausing needs the session list.
             .disabled(!canPause && !paused)
-            .help(paused ? "Resume this session"
-                  : !canPause ? "The session list could not be read, so pausing is off"
-                  : "Pause this session and everything it started")
+            .help(
+                paused
+                    ? "Resume this session"
+                    : !canPause
+                        ? "The session list could not be read, so pausing is off"
+                        : "Pause this session and everything it started"
+            )
             .frame(width: 18)
         }
     }
 
     private func reveal(_ path: String) {
         guard !path.isEmpty, path != "/" else { return }
-        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+        _ = finder.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 }
 
@@ -333,8 +362,17 @@ struct LeftoversView: View {
     @ObservedObject var model: Model
     let rows: [PanelData.LeftoverRow]
     let canStop: Bool
-    @State private var open = false
-    @State private var confirming = false
+    @State private var open: Bool
+    @State private var confirming: Bool
+
+    // Swift 6.3 coverage reports these inline State defaults as unexecuted.
+    init(model: Model, rows: [PanelData.LeftoverRow], canStop: Bool) {
+        self.model = model
+        self.rows = rows
+        self.canStop = canStop
+        _open = State(initialValue: false)
+        _confirming = State(initialValue: false)
+    }
 
     var body: some View {
         if !rows.isEmpty {
@@ -344,7 +382,8 @@ struct LeftoversView: View {
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(.secondary)
                         .frame(width: 10)
-                    Text("\(rows.count) leftover\(rows.count == 1 ? "" : "s")").fontWeight(.semibold)
+                    Text("\(rows.count) leftover\(rows.count == 1 ? "" : "s")").fontWeight(
+                        .semibold)
                     Text(summary).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                     if confirming {
@@ -357,12 +396,17 @@ struct LeftoversView: View {
                         .tint(.red)
                         .buttonStyle(.borderedProminent)
                     } else {
-                        Button("Clean up") { confirming = true; open = true }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!canStop || !model.stopping.isEmpty)
-                            .help(canStop ? "Stop every process and container no live session uses"
-                                  : "The session list could not be read, so stopping is off")
+                        Button("Clean up") {
+                            confirming = true
+                            open = true
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canStop || !model.stopping.isEmpty)
+                        .help(
+                            canStop
+                                ? "Stop every process and container no live session uses"
+                                : "The session list could not be read, so stopping is off")
                     }
                 }
                 .contentShape(Rectangle())
@@ -405,7 +449,9 @@ struct LeftoversView: View {
             if model.stopping.contains(row.id) {
                 ProgressView().controlSize(.mini).frame(width: 22)
             } else {
-                Button { Task { await model.stop([row.key]) } } label: {
+                Button {
+                    Task { await model.stop([row.key]) }
+                } label: {
                     Image(systemName: "xmark.circle.fill")
                 }
                 .buttonStyle(.plain)
@@ -421,7 +467,6 @@ struct LeftoversView: View {
 
 struct AppRowView: View {
     let row: PanelData.AppRow
-    @State private var hover = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -440,9 +485,23 @@ struct AppRowView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 4)
-        .background(hover ? Color.primary.opacity(0.05) : .clear)
-        .onHover { hover = $0 }
+        .modifier(HoverHighlight())
     }
+}
+
+/// Shades a row while the pointer is over it.
+struct HoverHighlight: ViewModifier {
+    @State var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(hovering ? Color.primary.opacity(0.05) : .clear)
+            .onHover(perform: $hovering.set)
+    }
+}
+
+extension Binding {
+    func set(_ value: Value) { wrappedValue = value }
 }
 
 struct MoreButton: View {
@@ -469,17 +528,7 @@ struct FooterView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Menu {
-                Picker("Update every", selection: $model.interval) {
-                    ForEach([2.0, 3, 5, 10], id: \.self) { Text("\(Int($0)) seconds").tag($0) }
-                }
-                Picker("Menu bar shows", selection: $model.indicator) {
-                    ForEach(IndicatorStyle.allCases) { Text($0.title).tag($0) }
-                }
-                Toggle("Start at login", isOn: Binding(
-                    get: { model.startsAtLogin },
-                    set: { model.setStartsAtLogin($0) }))
-                Divider()
-                Button("Quit Culprit") { NSApp.terminate(nil) }
+                SettingsMenu(model: model)
             } label: {
                 Image(systemName: "gearshape")
             }
@@ -489,6 +538,27 @@ struct FooterView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
+    }
+}
+
+/// What the gear button opens.
+struct SettingsMenu: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        Picker("Update every", selection: $model.interval) {
+            ForEach([2.0, 3, 5, 10], id: \.self) { Text("\(Int($0)) seconds").tag($0) }
+        }
+        Picker("Menu bar shows", selection: $model.indicator) {
+            ForEach(IndicatorStyle.allCases) { Text($0.title).tag($0) }
+        }
+        Toggle(
+            "Start at login",
+            isOn: Binding(
+                get: { model.startsAtLogin },
+                set: { model.setStartsAtLogin($0) }))
+        Divider()
+        Button("Quit Culprit") { NSApp.terminate(nil) }
     }
 }
 
@@ -527,18 +597,19 @@ enum IconCache {
 }
 
 struct Sparkline: View {
-    let values: [Double]
+    let values: [Double]?
     var dimmed = false
 
     var body: some View {
         Canvas { context, size in
-            guard values.count > 1 else { return }
-            let top = max(values.max() ?? 0, 50)
+            guard let values, values.count > 1 else { return }
+            let top = values.reduce(50, max)
             let step = size.width / CGFloat(values.count - 1)
             var path = Path()
             for (index, value) in values.enumerated() {
-                let point = CGPoint(x: CGFloat(index) * step,
-                                    y: size.height - 1 - CGFloat(value / top) * (size.height - 2))
+                let point = CGPoint(
+                    x: CGFloat(index) * step,
+                    y: size.height - 1 - CGFloat(value / top) * (size.height - 2))
                 index == 0 ? path.move(to: point) : path.addLine(to: point)
             }
             let color = dimmed ? Color.secondary.opacity(0.5) : Fmt.rowColor(values.last)
@@ -550,7 +621,8 @@ struct Sparkline: View {
 enum Fmt {
     static func cpu(_ value: Double?) -> String {
         guard let value else { return "—" }
-        return value < 10 && value > 0 ? String(format: "%.1f%%", value) : "\(Int(value.rounded()))%"
+        return value < 10 && value > 0
+            ? String(format: "%.1f%%", value) : "\(Int(value.rounded()))%"
     }
 
     static func mem(_ bytes: UInt64) -> String {

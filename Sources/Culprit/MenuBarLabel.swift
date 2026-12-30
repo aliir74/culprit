@@ -26,33 +26,41 @@ struct MenuBarLabel: View {
     var style: IndicatorStyle?
 
     var body: some View {
-        if let header = model.data?.header, let busy = header.busyPercent {
+        if let header = model.data?.header, let busy = header.busyPercent,
+            let busyCores = header.busyCores
+        {
             switch style ?? model.indicator {
             case .number:
                 Text("\(Int(busy.rounded()))%").monospacedDigit()
             case .culprit:
                 if let icon = model.busiestAppIcon {
-                    picture(CulpritMark(icon: icon, busy: busy, color: model.severity))
+                    Self.picture(CulpritMark(icon: icon, busy: busy, color: model.severity))
                 } else {
                     Image(systemName: "magnifyingglass")
                 }
             case .cores:
-                picture(CoreColumns(busyCores: header.busyCores ?? 0,
-                                    cpuCount: header.cpuCount, color: model.severity))
+                Self.picture(
+                    CoreColumns(
+                        busyCores: busyCores,
+                        cpuCount: header.cpuCount, color: model.severity))
             case .graph:
-                picture(LoadGraph(values: model.machineHistory, color: model.severity))
+                Self.picture(LoadGraph(values: model.machineHistory, color: model.severity))
             case .ring:
-                picture(LoadRing(busy: busy, color: model.severity,
-                                 overloaded: model.severity == .red))
+                Self.picture(
+                    LoadRing(
+                        busy: busy, color: model.severity,
+                        overloaded: model.severity == .red))
             }
         } else {
             Text("—")
         }
     }
 
-    private func picture(_ content: some View) -> Image {
+    static func picture(
+        _ content: some View, scale: CGFloat? = NSScreen.main?.backingScaleFactor
+    ) -> Image {
         let renderer = ImageRenderer(content: content)
-        renderer.scale = NSScreen.main?.backingScaleFactor ?? 2
+        renderer.scale = scale ?? 2
         guard let image = renderer.nsImage else { return Image(systemName: "questionmark") }
         image.isTemplate = false
         return Image(nsImage: image)
@@ -95,16 +103,18 @@ struct LoadGraph: View {
 
     var body: some View {
         Canvas { context, size in
-            context.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 2),
-                         with: .color(Indicator.track.opacity(0.6)))
+            context.fill(
+                Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 2),
+                with: .color(Indicator.track.opacity(0.6)))
             guard values.count > 1 else { return }
             // Fixed slots, newest at the right edge, so a short history does not stretch.
             let step = size.width / CGFloat(slots - 1)
             let start = CGFloat(slots - values.count) * step
             var line = Path()
             for (index, value) in values.enumerated() {
-                let point = CGPoint(x: start + CGFloat(index) * step,
-                                    y: size.height - 1 - CGFloat(min(value, 100) / 100) * (size.height - 2))
+                let point = CGPoint(
+                    x: start + CGFloat(index) * step,
+                    y: size.height - 1 - CGFloat(min(value, 100) / 100) * (size.height - 2))
                 index == 0 ? line.move(to: point) : line.addLine(to: point)
             }
             var area = line
@@ -145,7 +155,8 @@ struct CulpritMark: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Image(nsImage: icon).resizable().frame(width: Indicator.height, height: Indicator.height)
+            Image(nsImage: icon).resizable().frame(
+                width: Indicator.height, height: Indicator.height)
             ZStack(alignment: .bottom) {
                 Capsule().fill(Indicator.track)
                 Capsule().fill(color).frame(height: Indicator.height * min(busy, 100) / 100)

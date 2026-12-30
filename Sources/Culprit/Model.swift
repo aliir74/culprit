@@ -3,6 +3,56 @@ import Foundation
 import ServiceManagement
 import SwiftUI
 
+/// Everything the model does to the machine, so tests can keep it to their own processes.
+struct Machine: Sendable {
+    var read: @Sendable () -> RawSample = MachineReader().read
+    var pauses = PauseStore.standard
+    var signal: @Sendable (Int32, Int32) -> Int32 = kill
+    var stopContainer: @Sendable (String) -> Bool = Reaper.dockerStop
+    var reapLog = Reaper.defaultLogURL
+    /// Seconds a leftover gets to exit before it is killed.
+    var gracePeriod: TimeInterval = 5
+}
+
+/// Reads processes, containers and sessions. Slow: it shells out to docker and `claude`.
+struct MachineReader: Sendable {
+    private let rosterCache: URL?
+    private let collector = IncrementalCollector()
+
+    init(rosterCache: URL? = SessionRoster.cachePath) { self.rosterCache = rosterCache }
+
+    func read() -> RawSample {
+        let listing = ContainerCollector.current(timeout: 5)
+        return collector.collect(
+            containers: listing.containers,
+            dockerAnswered: listing.answered,
+            roster: SessionRoster.live(candidates: Self.claudeBinaries, cache: rosterCache))
+    }
+
+    /// Every `claude` install worth asking for the roster. Opened from Finder or as a login
+    /// item, the app gets launchd's `PATH`, which misses `~/.local/bin` where the native
+    /// installer puts it. Without it the roster is empty and every session shows as leftovers.
+    /// Looked up every tick, as the engine does, so an install made after launch is found.
+    static var claudeBinaries: [String] {
+        let home = NSHomeDirectory() as NSString
+        return Shell.locateAll(
+            "claude",
+            extraDirectories: [
+                home.appendingPathComponent(".local/bin"),
+                home.appendingPathComponent(".claude/local"),
+            ])
+    }
+}
+
+/// The login item service. `SMAppService` outside tests.
+@MainActor
+protocol LoginItem {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+extension SMAppService: LoginItem {}
+
 @MainActor
 final class Model: ObservableObject {
     static let shared = Model()
@@ -18,28 +68,30 @@ final class Model: ObservableObject {
     @Published private(set) var paused: [String: [PausedProcess]] = [:]
     @Published private(set) var pausing: Set<String> = []
     @Published var message: String?
-    @Published var interval: Double = UserDefaults.standard.object(forKey: "interval") as? Double ?? 3 {
-        didSet { UserDefaults.standard.set(interval, forKey: "interval") }
+    @Published var interval: Double {
+        didSet { defaults.set(interval, forKey: "interval") }
     }
-    @Published var indicator: IndicatorStyle = UserDefaults.standard.string(forKey: "indicator")
-        .flatMap(IndicatorStyle.init(rawValue:)) ?? .cores {
-        didSet { UserDefaults.standard.set(indicator.rawValue, forKey: "indicator") }
+    @Published var indicator: IndicatorStyle {
+        didSet { defaults.set(indicator.rawValue, forKey: "indicator") }
     }
 
-    /// Every `claude` install worth asking for the roster. Opened from Finder or as a login
-    /// item, the app gets launchd's `PATH`, which misses `~/.local/bin` where the native
-    /// installer puts it. Without it the roster is empty and every session shows as leftovers.
-    /// Looked up every tick, as the engine does, so an install made after launch is found.
-    nonisolated static var claudeBinaries: [String] {
-        let home = NSHomeDirectory() as NSString
-        return Shell.locateAll("claude", extraDirectories: [
-            home.appendingPathComponent(".local/bin"),
-            home.appendingPathComponent(".claude/local"),
-        ])
+    private let machine: Machine
+    private let defaults: UserDefaults
+    private let loginItem: any LoginItem
+
+    init(
+        machine: Machine = Machine(), defaults: UserDefaults = .standard,
+        loginItem: any LoginItem = SMAppService.mainApp
+    ) {
+        self.machine = machine
+        self.defaults = defaults
+        self.loginItem = loginItem
+        interval = defaults.object(forKey: "interval") as? Double ?? 3
+        indicator =
+            defaults.string(forKey: "indicator").flatMap(IndicatorStyle.init(rawValue:)) ?? .cores
     }
 
     private let historyLength = 24
-    private let collector = IncrementalCollector()
     private let bundles = BundleCache()
     private var previous: [ProcessSample] = []
     private var previousAt = Date()
@@ -54,32 +106,42 @@ final class Model: ObservableObject {
     /// a bare glyph.
     var busiestAppIcon: NSImage? {
         guard let data else { return nil }
-        let agent = data.agents.filter { ($0.cpu ?? 0) >= 50 }.max { ($0.cpu ?? 0) < ($1.cpu ?? 0) }
-        let app = data.apps.filter { $0.cpu >= 50 }.max { $0.cpu < $1.cpu }
-        guard agent != nil || app != nil else { return nil }
+        func busiest(_ rows: [(cpu: Double?, bundle: String?)]) -> (cpu: Double, bundle: String?)? {
+            rows.compactMap { row in row.cpu.map { (cpu: $0, bundle: row.bundle) } }
+                .filter { $0.cpu >= 50 }.max { $0.cpu < $1.cpu }
+        }
+        guard
+            let row = busiest(data.agents.map { ($0.cpu, $0.appBundle) })
+                ?? busiest(data.apps.map { ($0.cpu, $0.appBundle) })
+        else { return nil }
         // A process outside any app bundle (WebContent, a script) gets the generic app icon.
-        let bundle = agent.map { $0.appBundle } ?? app?.appBundle
-        return bundle.flatMap(IconCache.icon(for:)) ?? NSWorkspace.shared.icon(for: .applicationBundle)
+        return row.bundle.flatMap(IconCache.icon(for:))
+            ?? NSWorkspace.shared.icon(for: .applicationBundle)
     }
 
     var severity: Color { data?.header.severity ?? .secondary }
 
     func start() {
         guard ticker == nil else { return }
-        PauseStore.recover()
+        machine.pauses.recover()
         ticker = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refresh()
-                try? await Task.sleep(for: .seconds(self?.interval ?? 3))
+            while let interval = await self?.tick() {
+                try? await Task.sleep(for: .seconds(interval))
             }
         }
+    }
+
+    /// One reading, and how long to wait before the next.
+    private func tick() async -> Double {
+        await refresh()
+        return interval
     }
 
     func refresh() async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        guard let (snapshot, sample, cpu) = await collect() else { return }
+        let (snapshot, sample, cpu) = await collect()
         let bundles = self.bundles
         let built = await Task.detached(priority: .utility) {
             PanelBuilder.build(snapshot: snapshot, sample: sample, cpu: cpu, bundles: bundles)
@@ -105,31 +167,27 @@ final class Model: ObservableObject {
 
     /// Lifted from claude-top's app: sampling reads process environments and shells out to
     /// docker, so it runs detached and only the deltas cross back to the main actor.
-    private func collect() async -> (Snapshot, RawSample, [Int32: Double])? {
+    private func collect() async -> (Snapshot, RawSample, [Int32: Double]) {
         let baseline = previous
         let baselineAt = previousAt
         let baselineTicks = previousTicks
-        let collector = self.collector
+        let read = machine.read
 
         let result = await Task.detached(priority: .utility) {
-            () -> (Snapshot, RawSample, [Int32: Double])? in
-            let listing = ContainerCollector.current(timeout: 5)
-            let roster = SessionRoster.live(candidates: Self.claudeBinaries)
-            let sample = collector.collect(containers: listing.containers,
-                                           dockerAnswered: listing.answered,
-                                           roster: roster)
+            () -> (Snapshot, RawSample, [Int32: Double]) in
+            let sample = read()
             let cpu = AttributionEngine.cpuPercents(
                 earlier: baseline, earlierAt: baselineAt,
                 later: sample.processes, laterAt: sample.processesReadAt)
-            return (Sampler.attribute(sample, cpuPercents: cpu, previousTicks: baselineTicks),
-                    sample, cpu)
+            return (
+                Sampler.attribute(sample, cpuPercents: cpu, previousTicks: baselineTicks),
+                sample, cpu
+            )
         }.value
 
-        if let result {
-            previous = result.1.processes
-            previousAt = result.1.processesReadAt
-            previousTicks = result.1.machine.cpuTicks
-        }
+        previous = result.1.processes
+        previousAt = result.1.processesReadAt
+        previousTicks = result.1.machine.cpuTicks
         return result
     }
 
@@ -149,13 +207,11 @@ final class Model: ObservableObject {
         var kept = 0
         var failures: [String] = []
         for key in keys {
-            guard let (snapshot, sample, _) = await collect() else {
-                failures.append("could not read the machine")
-                break
-            }
+            let (snapshot, sample, _) = await collect()
             guard sample.roster.allowsReaping else {
-                failures.append("the session list could not be read, so live sessions "
-                                + "could look abandoned")
+                failures.append(
+                    "the session list could not be read, so live sessions "
+                        + "could look abandoned")
                 break
             }
             guard let group = snapshot.orphans.first(where: { $0.key == key }) else { continue }
@@ -170,34 +226,40 @@ final class Model: ObservableObject {
             let held = Set(paused.values.joined().filter(\.isSame).map(\.pid))
             // reapPlan picks Compose containers by worktree alone. When a live session
             // works in the same worktree as the leftovers, the containers are its too.
-            let liveWorktrees = Set(sample.roster.sessions.compactMap {
+            let liveWorktrees: [String] = sample.roster.sessions.compactMap {
                 Self.worktree(of: $0.cwd)
-            })
+            }
             let containers = full.containers.filter {
-                Self.worktree(of: $0.workingDirectory).map { !liveWorktrees.contains($0) } ?? true
+                let worktree = Self.worktree(of: $0.workingDirectory)
+                return !liveWorktrees.contains { $0 == worktree }
             }
             kept += full.containers.count - containers.count
-            let plan = ReapPlan(key: full.key,
-                                processes: full.processes.filter {
-                                    $0.pid != me && !held.contains($0.pid)
-                                },
-                                containers: containers, refusal: full.refusal)
+            let plan = ReapPlan(
+                key: full.key,
+                processes: full.processes.filter {
+                    $0.pid != me && !held.contains($0.pid)
+                },
+                containers: containers, refusal: full.refusal)
             guard !plan.isEmpty else { continue }
 
             // Pin each pid to the process it named when planned. A pid whose start time
             // has changed is a different process and is neither signalled nor waited on.
-            let started = Dictionary(sample.processes.map { ($0.pid, $0.startedAt) },
-                                     uniquingKeysWith: { a, _ in a })
+            let started = Dictionary(
+                sample.processes.map { ($0.pid, $0.startedAt) },
+                uniquingKeysWith: { a, _ in a })
             let same: @Sendable (Int32) -> Bool = { pid in
                 guard let expected = started[pid], let now = ProcInfo.startTime(pid) else {
                     return false
                 }
                 return abs(now.timeIntervalSince(expected)) < 1
             }
-            let reaper = Reaper(signaller: { pid, signal in same(pid) && kill(pid, signal) == 0 },
-                                isAlive: { pid in same(pid) && kill(pid, 0) == 0 })
+            let machine = self.machine
             let outcome = await Task.detached(priority: .userInitiated) {
-                reaper.execute(plan)
+                Reaper(
+                    signaller: { pid, signal in same(pid) && machine.signal(pid, signal) == 0 },
+                    isAlive: { pid in same(pid) && machine.signal(pid, 0) == 0 },
+                    stopContainer: machine.stopContainer, logURL: machine.reapLog
+                ).execute(plan, gracePeriod: machine.gracePeriod)
             }.value
 
             stopped += outcome.terminated.count + outcome.containersStopped.count
@@ -213,7 +275,8 @@ final class Model: ObservableObject {
             failures.append("kept \(kept) container(s) a live session in the same worktree uses")
         }
         if !failures.isEmpty {
-            message = failures.joined(separator: "; ").prefix(1).uppercased()
+            message =
+                failures.joined(separator: "; ").prefix(1).uppercased()
                 + failures.joined(separator: "; ").dropFirst() + "."
         } else if stopped == 0 {
             message = "Nothing left to stop."
@@ -235,10 +298,7 @@ final class Model: ObservableObject {
         defer { pausing.remove(id) }
         message = nil
 
-        guard let (snapshot, sample, _) = await collect() else {
-            message = "Could not read the machine."
-            return
-        }
+        let (snapshot, sample, _) = await collect()
         guard sample.roster.allowsReaping else {
             message = "The session list could not be read, so pausing is off."
             return
@@ -254,7 +314,7 @@ final class Model: ObservableObject {
         }
 
         paused[id] = planned
-        guard PauseStore.save(paused) else {
+        guard machine.pauses.save(paused) else {
             paused[id] = nil
             message = "Could not record the pause on disk, so nothing was paused."
             return
@@ -263,9 +323,9 @@ final class Model: ObservableObject {
         // `applicationWillTerminate` runs here too: a quit cannot land between the record
         // and the signals and leave a process stopped with nothing left to resume it. The
         // session's root goes first, so it cannot react to its children stopping.
-        var stopped = planned.filter { $0.isSame && kill($0.pid, SIGSTOP) == 0 }
+        var stopped = planned.filter { $0.isSame && machine.signal($0.pid, SIGSTOP) == 0 }
         paused[id] = stopped.isEmpty ? nil : stopped
-        PauseStore.save(paused)
+        machine.pauses.save(paused)
         if stopped.isEmpty {
             message = "Nothing to pause."
             return
@@ -274,16 +334,18 @@ final class Model: ObservableObject {
         // A child can fork between the reading and its own stop. Read again until the
         // group holds nothing new; with the root stopped, that settles within a pass or two.
         for _ in 0..<3 {
-            guard let (snapshot, sample, _) = await collect(), paused[id] != nil,
-                  let group = snapshot.sessions.first(where: { $0.key == key }) else { break }
+            let (snapshot, sample, _) = await collect()
+            guard paused[id] != nil,
+                let group = snapshot.sessions.first(where: { $0.key == key })
+            else { break }
             let known = Set(stopped.map(\.pid))
             let late = members(of: group, in: sample).filter { !known.contains($0.pid) }
             guard !late.isEmpty else { break }
             paused[id] = stopped + late
-            guard PauseStore.save(paused) else { break }
-            stopped += late.filter { $0.isSame && kill($0.pid, SIGSTOP) == 0 }
+            guard machine.pauses.save(paused) else { break }
+            stopped += late.filter { $0.isSame && machine.signal($0.pid, SIGSTOP) == 0 }
             paused[id] = stopped
-            PauseStore.save(paused)
+            machine.pauses.save(paused)
         }
         await refresh()
     }
@@ -301,13 +363,13 @@ final class Model: ObservableObject {
         let recorded = Array((paused[id] ?? []).reversed())
         await Task.detached(priority: .userInitiated) { _ = PauseStore.resume(recorded) }.value
 
-        if let (snapshot, sample, _) = await collect(),
-           let group = snapshot.sessions.first(where: { $0.key == key }) {
+        let (snapshot, sample, _) = await collect()
+        if let group = snapshot.sessions.first(where: { $0.key == key }) {
             let current = Array(members(of: group, in: sample).reversed())
             await Task.detached(priority: .userInitiated) { _ = PauseStore.resume(current) }.value
         }
         paused[id] = nil
-        PauseStore.save(paused)
+        machine.pauses.save(paused)
         await refresh()
     }
 
@@ -315,29 +377,31 @@ final class Model: ObservableObject {
     func resumeAllNow() {
         for processes in paused.values { PauseStore.resume(processes.reversed()) }
         paused = [:]
-        PauseStore.save(paused)
+        machine.pauses.save(paused)
     }
 
     /// Shows what an already running Culprit has paused, without touching it. For
     /// `--snapshot`, which runs beside the installed app and must not undo its pauses.
     func showRecordedPauses() {
         pausesReadOnly = true
-        paused = PauseStore.load()
+        paused = machine.pauses.load()
     }
 
     /// A session's processes pinned to their start times, root first. Never Culprit
     /// itself, and never another live session's root, which can sit in this group when
     /// one session started another.
     private func members(of group: AttributionGroup, in sample: RawSample) -> [PausedProcess] {
-        let started = Dictionary(sample.processes.map { ($0.pid, $0.startedAt) },
-                                 uniquingKeysWith: { a, _ in a })
+        let started = Dictionary(
+            sample.processes.map { ($0.pid, $0.startedAt) },
+            uniquingKeysWith: { a, _ in a })
         let me = getpid()
         let otherRoots = Set(sample.roster.sessions.map(\.pid).filter { $0 != group.sessionPID })
         var pids = group.pids.filter { $0 != group.sessionPID }
         if let root = group.sessionPID { pids.insert(root, at: 0) }
         return pids.compactMap { pid in
             guard pid > 1, pid != me, !otherRoots.contains(pid),
-                  let startedAt = started[pid] else { return nil }
+                let startedAt = started[pid]
+            else { return nil }
             return PausedProcess(pid: pid, startedAt: startedAt)
         }
     }
@@ -350,27 +414,30 @@ final class Model: ObservableObject {
         for id in ended.keys { paused[id] = nil }
         guard !pausesReadOnly else { return }
         for processes in ended.values { PauseStore.resume(processes.reversed()) }
-        PauseStore.save(paused)
+        machine.pauses.save(paused)
     }
 
     /// The worktree a path is in, matched the way ClaudeTopKit's `worktreeID(forPath:)`
     /// matches it (internal there): the repo folder before the marker, the worktree after.
     nonisolated static func worktree(of path: String) -> String? {
         guard let marker = path.range(of: "/.claude/worktrees/"),
-              let repo = path[..<marker.lowerBound].split(separator: "/").last,
-              let worktree = path[marker.upperBound...].split(separator: "/").first
+            let repo = path[..<marker.lowerBound].split(separator: "/").last,
+            let worktree = path[marker.upperBound...].split(separator: "/").first
         else { return nil }
         return "\(repo)/\(worktree)"
     }
 
     // MARK: - login item
 
-    var startsAtLogin: Bool { SMAppService.mainApp.status == .enabled }
+    var startsAtLogin: Bool { loginItem.status == .enabled }
 
     func setStartsAtLogin(_ wanted: Bool) {
         do {
-            if wanted { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
+            if wanted {
+                try loginItem.register()
+            } else {
+                try loginItem.unregister()
+            }
         } catch {
             message = "Login item: \(error.localizedDescription). Install into /Applications first."
         }
