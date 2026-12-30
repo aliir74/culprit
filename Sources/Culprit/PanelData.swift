@@ -17,7 +17,7 @@ struct PanelData: Sendable {
     }
 
     struct PathLine: Sendable, Identifiable {
-        let path: String          // absolute, or "" when unreadable
+        let path: String  // absolute, or "" when unreadable
         let display: String
         let cpu: Double
         let rss: UInt64
@@ -71,7 +71,8 @@ final class BundleCache: @unchecked Sendable {
     private let lock = NSLock()
 
     func lookup(_ process: ProcessSample) -> (bundle: String?, executable: String?) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         if let hit = byPID[process.pid], hit.startedAt == process.startedAt {
             return (hit.bundle, hit.executable)
         }
@@ -82,16 +83,20 @@ final class BundleCache: @unchecked Sendable {
     }
 
     func prune(keeping pids: Set<Int32>) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         byPID = byPID.filter { pids.contains($0.key) }
     }
 }
 
 enum PanelBuilder {
-    static func build(snapshot: Snapshot, sample: RawSample, cpu: [Int32: Double],
-                      bundles: BundleCache) -> PanelData {
-        let byPID = Dictionary(sample.processes.map { ($0.pid, $0) },
-                               uniquingKeysWith: { a, _ in a })
+    static func build(
+        snapshot: Snapshot, sample: RawSample, cpu: [Int32: Double],
+        bundles: BundleCache
+    ) -> PanelData {
+        let byPID = Dictionary(
+            sample.processes.map { ($0.pid, $0) },
+            uniquingKeysWith: { a, _ in a })
         bundles.prune(keeping: Set(byPID.keys))
 
         let machine = snapshot.machine
@@ -107,8 +112,9 @@ enum PanelBuilder {
             hiddenProcesses: max(0, machine.processCount - sample.processes.count),
             totalProcesses: machine.processCount)
 
-        let sessionsByPID = Dictionary(sample.roster.sessions.map { ($0.pid, $0) },
-                                       uniquingKeysWith: { a, _ in a })
+        let sessionsByPID = Dictionary(
+            sample.roster.sessions.map { ($0.pid, $0) },
+            uniquingKeysWith: { a, _ in a })
 
         let agents = snapshot.sessions.map { group -> PanelData.AgentRow in
             let session = group.sessionPID.flatMap { sessionsByPID[$0] }
@@ -116,7 +122,8 @@ enum PanelBuilder {
             let git = cwd.flatMap(GitLocation.find(from:))
             let base = git?.root ?? cwd
 
-            let title = git?.repo ?? cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let title =
+                git?.repo ?? cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
                 ?? group.label
             var subtitle: String?
             if let git, let branch = git.branch, !git.isDefaultBranch {
@@ -129,16 +136,17 @@ enum PanelBuilder {
             let detail = detailLine(group: group, hottest: paths.first, base: base)
             let app = group.sessionPID.flatMap { hostApp(of: $0, byPID: byPID, bundles: bundles) }
 
-            return PanelData.AgentRow(id: "\(group.key)", key: group.key, title: title,
-                                      subtitle: subtitle,
-                                      detail: detail, cpu: group.cpuPercent,
-                                      rss: group.rssBytes, appBundle: app,
-                                      folder: base, paths: paths)
+            return PanelData.AgentRow(
+                id: "\(group.key)", key: group.key, title: title,
+                subtitle: subtitle,
+                detail: detail, cpu: group.cpuPercent,
+                rss: group.rssBytes, appBundle: app,
+                folder: base, paths: paths)
         }
 
         let leftovers = snapshot.orphans.map { group -> PanelData.LeftoverRow in
             var title = group.label
-            if case let .orphan(repo, worktree) = group.key, !repo.isEmpty {
+            if case .orphan(let repo, let worktree) = group.key, !repo.isEmpty {
                 title = "\(repo) · \(worktree)"
             } else {
                 // No worktree to name it after: say where its processes run instead of a
@@ -155,22 +163,27 @@ enum PanelBuilder {
             }.joined(separator: ", ")
             return PanelData.LeftoverRow(
                 id: "\(group.key)", key: group.key, title: title,
-                detail: names.isEmpty ? (group.containerIDs.isEmpty ? nil : "containers only") : names,
+                detail: names.isEmpty
+                    ? (group.containerIDs.isEmpty ? nil : "containers only") : names,
                 cpu: group.cpuPercent, rss: group.rssBytes,
                 containers: group.containerIDs.count,
                 age: group.oldestProcessStartedAt.map { machine.capturedAt.timeIntervalSince($0) })
         }
 
-        let apps = appRows(groups: snapshot.everythingElse, byPID: byPID, cpu: cpu,
-                           bundles: bundles)
+        let apps = appRows(
+            groups: snapshot.everythingElse, byPID: byPID, cpu: cpu,
+            bundles: bundles)
 
-        return PanelData(header: header, agents: agents, leftovers: leftovers, apps: apps,
-                         canStop: sample.roster.allowsReaping)
+        return PanelData(
+            header: header, agents: agents, leftovers: leftovers, apps: apps,
+            canStop: sample.roster.allowsReaping)
     }
 
     /// The group's processes bucketed by working directory, hottest first.
-    private static func pathLines(pids: [Int32], byPID: [Int32: ProcessSample],
-                                  cpu: [Int32: Double], base: String?) -> [PanelData.PathLine] {
+    private static func pathLines(
+        pids: [Int32], byPID: [Int32: ProcessSample],
+        cpu: [Int32: Double], base: String?
+    ) -> [PanelData.PathLine] {
         var buckets: [String: (cpu: Double, rss: UInt64, names: [String: Int])] = [:]
         for pid in pids {
             guard let process = byPID[pid] else { continue }
@@ -186,18 +199,25 @@ enum PanelBuilder {
                 $0.value > 1 ? "\($0.value)× \($0.key)" : $0.key
             }.joined(separator: ", ")
             let display: String
-            if path.isEmpty { display = "unknown folder" }
-            else if path == base { display = "." }
-            else { display = PathFormat.short(path, relativeTo: base) }
-            return PanelData.PathLine(path: path, display: display, cpu: bucket.cpu,
-                                      rss: bucket.rss, names: names)
+            if path.isEmpty {
+                display = "unknown folder"
+            } else if path == base {
+                display = "."
+            } else {
+                display = PathFormat.short(path, relativeTo: base)
+            }
+            return PanelData.PathLine(
+                path: path, display: display, cpu: bucket.cpu,
+                rss: bucket.rss, names: names)
         }
         .sorted { $0.cpu > $1.cpu }
     }
 
     /// "apps/front-v2 · 4× vitest": where the heat is and what is making it.
-    private static func detailLine(group: AttributionGroup, hottest: PanelData.PathLine?,
-                                   base: String?) -> String? {
+    private static func detailLine(
+        group: AttributionGroup, hottest: PanelData.PathLine?,
+        base: String?
+    ) -> String? {
         let kinds = group.breakdown.filter { ($0.cpuPercent ?? 0) >= 1 }.prefix(2)
         let what = (kinds.isEmpty ? Array(group.breakdown.prefix(1)) : Array(kinds)).map {
             $0.count > 1 ? "\($0.count)× \($0.name)" : $0.name
@@ -212,8 +232,10 @@ enum PanelBuilder {
 
     /// The app a session runs inside (T3 Code, Ghostty, Terminal, the Claude app), found by
     /// walking up the process tree to the first ancestor that lives in an `.app` bundle.
-    private static func hostApp(of pid: Int32, byPID: [Int32: ProcessSample],
-                                bundles: BundleCache) -> String? {
+    private static func hostApp(
+        of pid: Int32, byPID: [Int32: ProcessSample],
+        bundles: BundleCache
+    ) -> String? {
         var current = byPID[pid]
         for _ in 0..<24 {
             guard let process = current, process.pid > 1 else { return nil }
@@ -225,9 +247,12 @@ enum PanelBuilder {
 
     /// Everything outside agent sessions, regrouped by the app each process belongs to,
     /// so "Other processes 91%" becomes T3 Code, Slack, WindowServer and so on.
-    private static func appRows(groups: [AttributionGroup], byPID: [Int32: ProcessSample],
-                                cpu: [Int32: Double], bundles: BundleCache) -> [PanelData.AppRow] {
-        var buckets: [String: (name: String, bundle: String?, cpu: Double, rss: UInt64, count: Int)] = [:]
+    private static func appRows(
+        groups: [AttributionGroup], byPID: [Int32: ProcessSample],
+        cpu: [Int32: Double], bundles: BundleCache
+    ) -> [PanelData.AppRow] {
+        var buckets:
+            [String: (name: String, bundle: String?, cpu: Double, rss: UInt64, count: Int)] = [:]
         for group in groups {
             for pid in group.pids {
                 guard let process = byPID[pid] else { continue }
@@ -249,8 +274,9 @@ enum PanelBuilder {
             }
         }
         return buckets.map { key, b in
-            PanelData.AppRow(id: key, name: b.name, appBundle: b.bundle, cpu: b.cpu,
-                             rss: b.rss, count: b.count)
+            PanelData.AppRow(
+                id: key, name: b.name, appBundle: b.bundle, cpu: b.cpu,
+                rss: b.rss, count: b.count)
         }
         .sorted { $0.cpu == $1.cpu ? $0.rss > $1.rss : $0.cpu > $1.cpu }
     }

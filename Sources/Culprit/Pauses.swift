@@ -17,22 +17,26 @@ struct PausedProcess: Codable, Hashable, Sendable {
 
 /// The pauses Culprit holds, kept on disk so that a crash or a `kill -9` cannot leave a
 /// session frozen: the next launch resumes whatever is still recorded here.
-enum PauseStore {
-    static let url = FileManager.default.urls(for: .applicationSupportDirectory,
-                                              in: .userDomainMask)[0]
-        .appendingPathComponent("Culprit/paused.json")
+struct PauseStore: Sendable {
+    static let standard = PauseStore(
+        url: FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask)[0]
+            .appendingPathComponent("Culprit/paused.json"))
+
+    let url: URL
 
     /// Row id to the processes paused under it.
-    static func load() -> [String: [PausedProcess]] {
+    func load() -> [String: [PausedProcess]] {
         guard let data = try? Data(contentsOf: url),
-              let paused = try? JSONDecoder().decode([String: [PausedProcess]].self, from: data)
+            let paused = try? JSONDecoder().decode([String: [PausedProcess]].self, from: data)
         else { return [:] }
         return paused
     }
 
     /// False when the record could not be written. A pause must not go ahead without one.
     @discardableResult
-    static func save(_ paused: [String: [PausedProcess]]) -> Bool {
+    func save(_ paused: [String: [PausedProcess]]) -> Bool {
         let fm = FileManager.default
         guard !paused.isEmpty else {
             try? fm.removeItem(at: url)
@@ -40,8 +44,9 @@ enum PauseStore {
         }
         do {
             let data = try JSONEncoder().encode(paused)
-            try fm.createDirectory(at: url.deletingLastPathComponent(),
-                                   withIntermediateDirectories: true)
+            try fm.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
             return true
         } catch {
@@ -57,10 +62,10 @@ enum PauseStore {
 
     /// Resumes everything on disk and clears it. Run at launch, before anything else
     /// could pause, to undo what a previous run left behind.
-    static func recover() {
+    func recover() {
         let leftover = load()
         guard !leftover.isEmpty else { return }
-        for processes in leftover.values { resume(processes.reversed()) }
+        for processes in leftover.values { Self.resume(processes.reversed()) }
         save([:])
     }
 }

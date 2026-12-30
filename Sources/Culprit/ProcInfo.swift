@@ -11,8 +11,11 @@ enum ProcInfo {
         let path = withUnsafeBytes(of: &info.pvi_cdir.vip_path) { raw in
             String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
         }
-        return path.isEmpty ? nil : path
+        return readable(path)
     }
+
+    /// The kernel answers with an empty path when it cannot name the folder.
+    static func readable(_ path: String) -> String? { path.isEmpty ? nil : path }
 
     /// When the kernel started this pid, or nil if no such process. Paired with a pid it
     /// identifies one process: a recycled pid has a different start time.
@@ -20,14 +23,16 @@ enum ProcInfo {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec)
-                    + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
+        return Date(
+            timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec)
+                + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
     }
 
     static func executablePath(_ pid: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        return String(cString: buffer)
+        let length = Int(proc_pidpath(pid, &buffer, UInt32(buffer.count)))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
     /// The outermost `.app` bundle an executable lives in. Helpers nest bundles inside
@@ -58,14 +63,16 @@ struct GitLocation: Sendable {
             var isDirectory: ObjCBool = false
             if fm.fileExists(atPath: git.path, isDirectory: &isDirectory) {
                 if isDirectory.boolValue {
-                    return GitLocation(root: url.path, repo: url.lastPathComponent,
-                                       branch: branch(headAt: git.path + "/HEAD"),
-                                       isLinkedWorktree: false)
+                    return GitLocation(
+                        root: url.path, repo: url.lastPathComponent,
+                        branch: branch(headAt: git.path + "/HEAD"),
+                        isLinkedWorktree: false)
                 }
                 // A linked worktree: `.git` is a file pointing at
                 // <main>/.git/worktrees/<name>.
                 guard let text = try? String(contentsOf: git, encoding: .utf8),
-                      let marker = text.range(of: "gitdir:") else { return nil }
+                    let marker = text.range(of: "gitdir:")
+                else { return nil }
                 var gitDir = text[marker.upperBound...]
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !gitDir.hasPrefix("/") {
@@ -77,9 +84,10 @@ struct GitLocation: Sendable {
                 } else {
                     repo = url.lastPathComponent
                 }
-                return GitLocation(root: url.path, repo: repo,
-                                   branch: branch(headAt: gitDir + "/HEAD"),
-                                   isLinkedWorktree: true)
+                return GitLocation(
+                    root: url.path, repo: repo,
+                    branch: branch(headAt: gitDir + "/HEAD"),
+                    isLinkedWorktree: true)
             }
             if url.path == "/" { break }
             url.deleteLastPathComponent()
@@ -88,10 +96,13 @@ struct GitLocation: Sendable {
     }
 
     private static func branch(headAt path: String) -> String? {
-        guard let head = try? String(contentsOfFile: path, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        guard
+            let head = try? String(contentsOfFile: path, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
         let prefix = "ref: refs/heads/"
-        return head.hasPrefix(prefix) ? String(head.dropFirst(prefix.count)) : String(head.prefix(7))
+        return head.hasPrefix(prefix)
+            ? String(head.dropFirst(prefix.count)) : String(head.prefix(7))
     }
 
     var isDefaultBranch: Bool { branch == "main" || branch == "master" }
